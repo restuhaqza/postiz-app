@@ -5,6 +5,22 @@ export interface ClientInformation {
   client_secret: string;
   instanceUrl: string;
 }
+
+export type ChannelPreviewMedia = {
+  type: 'image' | 'video';
+  url?: string;
+  thumbnailUrl?: string;
+};
+
+export type ChannelPreviewPost = {
+  id: string;
+  text: string;
+  url?: string;
+  publishedAt: string;
+  mediaType: 'image' | 'video' | 'carousel' | 'text';
+  media: ChannelPreviewMedia[];
+  username?: string;
+};
 export interface IAuthenticator {
   authenticate(
     params: {
@@ -31,6 +47,11 @@ export interface IAuthenticator {
   ): Promise<AnalyticsData[]>;
   analyticsPreviousPeriod?: boolean; // analytics() honors `offset`, so the previous period is loaded for comparison
   analyticsDays?(): number[]; // Date ranges (in days) analytics() supports, empty hides the channel analytics
+  latestPosts?(
+    id: string,
+    accessToken: string,
+    limit: number
+  ): Promise<ChannelPreviewPost[]>;
   postAnalytics?(
     integrationId: string,
     accessToken: string,

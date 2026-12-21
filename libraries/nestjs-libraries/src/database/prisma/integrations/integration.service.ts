@@ -9,6 +9,7 @@ import { IntegrationRepository } from '@gitroom/nestjs-libraries/database/prisma
 import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integration.manager';
 import {
   AnalyticsData,
+  ChannelPreviewPost,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { Integration, Organization } from '@prisma/client';
@@ -934,6 +935,166 @@ export class IntegrationService {
         HttpStatus.INTERNAL_SERVER_ERROR
       );
     }
+  }
+
+  async getChannelPreview(
+    org: Organization,
+    integrationId: string,
+    limit = 12
+  ) {
+    const getIntegration = await this.getIntegrationById(org.id, integrationId);
+
+    if (
+      !getIntegration ||
+      getIntegration.deletedAt ||
+      getIntegration.type !== 'social'
+    ) {
+      throw new HttpException('Invalid integration', HttpStatus.NOT_FOUND);
+    }
+
+    const integrationProvider = this._integrationManager.getSocialIntegration(
+      getIntegration.providerIdentifier
+    );
+    const loadLatestPosts = integrationProvider?.latestPosts?.bind(
+      integrationProvider
+    );
+
+    if (!loadLatestPosts) {
+      throw new HttpException(
+        'This channel does not support account preview',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    const postsLimit = Math.min(24, Math.max(1, Number(limit) || 12));
+
+    const refresh = async () => {
+      const data = await this._refreshIntegrationService
+        .refresh(getIntegration)
+        .catch((err) => {
+          if (err instanceof HttpException) {
+            throw err;
+          }
+          return undefined;
+        });
+      if (!data?.accessToken) {
+        throw new HttpException(
+          'Could not refresh the channel token. Reconnect the channel and try again.',
+          HttpStatus.BAD_GATEWAY
+        );
+      }
+      getIntegration.token = data.accessToken;
+      if (data.refreshToken) {
+        getIntegration.refreshToken = data.refreshToken;
+      }
+      if (integrationProvider.refreshWait) {
+        await timer(10000);
+      }
+    };
+
+    if (
+      dayjs(getIntegration.tokenExpiration).isBefore(dayjs()) &&
+      !integrationProvider.noRefreshBeforeCall
+    ) {
+      await refresh();
+    }
+
+    let posts: ChannelPreviewPost[];
+    try {
+      posts = await loadLatestPosts(
+        getIntegration.internalId,
+        getIntegration.token,
+        postsLimit
+      );
+    } catch (err) {
+      if (
+        err instanceof RefreshToken &&
+        !integrationProvider.noRefreshBeforeCall
+      ) {
+        await refresh();
+        try {
+          posts = await loadLatestPosts(
+            getIntegration.internalId,
+            getIntegration.token,
+            postsLimit
+          );
+        } catch (retryErr) {
+          throw new HttpException(
+            this.previewErrorMessage(retryErr),
+            HttpStatus.BAD_GATEWAY
+          );
+        }
+      } else {
+        throw new HttpException(
+          this.previewErrorMessage(err),
+          HttpStatus.BAD_GATEWAY
+        );
+      }
+    }
+
+    const timestamp = (value: string) => {
+      const time = Date.parse(
+        value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2')
+      );
+      return Number.isNaN(time) ? 0 : time;
+    };
+    const latestFirst = [...posts].sort(
+      (left, right) =>
+        timestamp(right.publishedAt) - timestamp(left.publishedAt)
+    );
+
+    return {
+      integration: {
+        id: getIntegration.id,
+        name: getIntegration.customName || getIntegration.name,
+        identifier: getIntegration.providerIdentifier,
+        picture: getIntegration.picture || '/no-picture.jpg',
+        profile: getIntegration.profile,
+      },
+      posts: latestFirst,
+    };
+  }
+
+  private previewErrorMessage(err: unknown) {
+    if (err && typeof err === 'object' && 'details' in err) {
+      const details: unknown = err.details;
+      if (Array.isArray(details) && details.length > 0) {
+        const first: unknown = details[0];
+        if (
+          first &&
+          typeof first === 'object' &&
+          'json' in first &&
+          typeof first.json === 'string'
+        ) {
+          const detailJson = first.json;
+          try {
+            const parsed: unknown = JSON.parse(detailJson);
+            if (parsed && typeof parsed === 'object') {
+              if (
+                'error' in parsed &&
+                parsed.error &&
+                typeof parsed.error === 'object' &&
+                'message' in parsed.error &&
+                typeof parsed.error.message === 'string'
+              ) {
+                return parsed.error.message;
+              }
+              if ('message' in parsed && typeof parsed.message === 'string') {
+                return parsed.message;
+              }
+            }
+          } catch (parseError) {
+            /** fall back to the provider message */
+          }
+        }
+      }
+    }
+
+    if (err instanceof Error && err.message && err.message !== 'Unknown Error') {
+      return err.message;
+    }
+
+    return 'Could not load recent posts. Reconnect the channel or check its permissions and try again.';
   }
 
   async checkAnalytics(

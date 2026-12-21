@@ -1,6 +1,8 @@
 import {
   AnalyticsData,
   AuthTokenDetails,
+  ChannelPreviewMedia,
+  ChannelPreviewPost,
   PendingCheckResponse,
   PostDetails,
   PostResponse,
@@ -20,6 +22,26 @@ import { stripHtmlValidation } from '@gitroom/helpers/utils/strip.html.validatio
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
 import { ThreadsDto } from '@gitroom/nestjs-libraries/dtos/posts/providers-settings/threads.dto';
 import { Rules } from '@gitroom/nestjs-libraries/chat/rules.description.decorator';
+import { z } from 'zod';
+
+const previewMediaSchema = z.object({
+  media_type: z.string().nullish(),
+  media_url: z.string().nullish(),
+  thumbnail_url: z.string().nullish(),
+});
+
+const previewPostSchema = previewMediaSchema.extend({
+  id: z.union([z.string(), z.number()]).transform(String),
+  text: z.string().nullish(),
+  permalink: z.string().nullish(),
+  timestamp: z.string().nullish(),
+  username: z.string().nullish(),
+  children: z.object({ data: z.array(previewMediaSchema).nullish() }).nullish(),
+});
+
+const previewResponseSchema = z.object({
+  data: z.array(previewPostSchema).nullish(),
+});
 
 @Rules(
   'If the content of the post (text, pictures or video) was made with AI, ask the user if they want to mark it as AI, and set made_with_ai to true only when they say yes.'
@@ -774,6 +796,86 @@ export class ThreadsProvider extends SocialAbstract implements SocialProvider {
 
   analyticsDays() {
     return [7, 30];
+  }
+
+  async latestPosts(
+    id: string,
+    accessToken: string,
+    limit = 12
+  ): Promise<ChannelPreviewPost[]> {
+    const fields = [
+      'id',
+      'media_type',
+      'media_url',
+      'permalink',
+      'thumbnail_url',
+      'timestamp',
+      'text',
+      'username',
+      'children{media_type,media_url,thumbnail_url}',
+    ].join(',');
+
+    const payload: unknown = await (
+      await this.fetch(
+        `https://graph.threads.net/v1.0/${id}/threads?fields=${fields}&limit=${limit}&access_token=${accessToken}`,
+        {},
+        this.identifier
+      )
+    ).json();
+    const parsed = previewResponseSchema.safeParse(payload);
+
+    if (!parsed.success) {
+      throw new Error('Threads returned an unexpected posts response');
+    }
+
+    return (parsed.data.data || []).map((post) => {
+      const rawType = post.media_type;
+      const children = post.children?.data || [];
+      const mediaType: ChannelPreviewPost['mediaType'] =
+        rawType === 'CAROUSEL_ALBUM'
+          ? 'carousel'
+          : rawType === 'IMAGE'
+          ? 'image'
+          : rawType === 'VIDEO'
+          ? 'video'
+          : 'text';
+      const mediaSource =
+        mediaType === 'carousel'
+          ? children
+          : mediaType === 'text'
+          ? []
+          : [post];
+      const media = mediaSource
+        .map((item) => this.previewMedia(item))
+        .filter((item): item is ChannelPreviewMedia => !!item);
+
+      return {
+        id: post.id,
+        text: post.text || '',
+        url: post.permalink || undefined,
+        publishedAt: post.timestamp || '',
+        mediaType,
+        media,
+        username: post.username || undefined,
+      };
+    });
+  }
+
+  private previewMedia(
+    item: z.infer<typeof previewMediaSchema>
+  ): ChannelPreviewMedia | null {
+    const isVideo = item.media_type === 'VIDEO';
+    if (!isVideo && item.media_type !== 'IMAGE') {
+      return null;
+    }
+    if (!item.media_url && !item.thumbnail_url) {
+      return null;
+    }
+    return {
+      type: isVideo ? 'video' : 'image',
+      ...(item.media_url ? { url: item.media_url } : {}),
+      ...(item.thumbnail_url ? { thumbnailUrl: item.thumbnail_url } : {}),
+    };
   }
 
   async analytics(

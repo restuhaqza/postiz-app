@@ -170,6 +170,7 @@ export class IntegrationsController {
             changeProfilePicture: !!findIntegration?.changeProfilePicture,
             changeNickName: !!findIntegration?.changeNickname,
             analyticsDays: findIntegration?.analyticsDays?.() || [],
+            previewSupported: !!findIntegration?.latestPosts,
             customer: p.customer,
             additionalSettings: p.additionalSettings || '[]',
             // the automation actions this channel's permissions allow
@@ -232,6 +233,19 @@ export class IntegrationsController {
       : { name: '' };
 
     return this._integrationService.updateNameAndUrl(id, name, url);
+  }
+
+  @Get('/:id/preview')
+  async getChannelPreview(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string,
+    @Query('limit') limit?: string
+  ) {
+    return this._integrationService.getChannelPreview(
+      org,
+      id,
+      Math.min(24, Math.max(1, Number(limit) || 12))
+    );
   }
 
   @Get('/:id')
