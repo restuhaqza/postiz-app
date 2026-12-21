@@ -21,6 +21,55 @@ export type ChannelPreviewPost = {
   media: ChannelPreviewMedia[];
   username?: string;
 };
+
+export type DiscoveryPost = ChannelPreviewPost & {
+  likeCount?: number;
+  commentsCount?: number;
+};
+
+export type DiscoveryProfile = {
+  id?: string;
+  username: string;
+  name?: string;
+  picture?: string;
+  followersCount?: number;
+  mediaCount?: number;
+};
+
+export type DiscoveryQuery = {
+  query?: string;
+  username?: string;
+  limit: number;
+};
+
+export type DiscoveryResult = {
+  provider: string;
+  profile?: DiscoveryProfile;
+  posts: DiscoveryPost[];
+  query?: string;
+  username?: string;
+};
+
+export type DiscoveryActionType =
+  | 'like'
+  | 'unlike'
+  | 'reply'
+  | 'quote'
+  | 'repost';
+
+export type DiscoveryActionRequest = {
+  action: DiscoveryActionType;
+  targetId: string;
+  text?: string;
+};
+
+export type DiscoveryActionResult = {
+  success: boolean;
+  action: DiscoveryActionType;
+  targetId: string;
+  postId?: string;
+  url?: string;
+};
 export interface IAuthenticator {
   authenticate(
     params: {
@@ -52,6 +101,16 @@ export interface IAuthenticator {
     accessToken: string,
     limit: number
   ): Promise<ChannelPreviewPost[]>;
+  discover?(
+    id: string,
+    accessToken: string,
+    params: DiscoveryQuery
+  ): Promise<DiscoveryResult>;
+  discoverAction?(
+    id: string,
+    accessToken: string,
+    request: DiscoveryActionRequest
+  ): Promise<DiscoveryActionResult>;
   postAnalytics?(
     integrationId: string,
     accessToken: string,

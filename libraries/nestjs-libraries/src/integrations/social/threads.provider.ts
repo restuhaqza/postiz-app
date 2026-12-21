@@ -3,6 +3,11 @@ import {
   AuthTokenDetails,
   ChannelPreviewMedia,
   ChannelPreviewPost,
+  DiscoveryActionRequest,
+  DiscoveryActionResult,
+  DiscoveryPost,
+  DiscoveryQuery,
+  DiscoveryResult,
   PendingCheckResponse,
   PostDetails,
   PostResponse,
@@ -55,6 +60,7 @@ export class ThreadsProvider extends SocialAbstract implements SocialProvider {
     'threads_content_publish',
     'threads_manage_replies',
     'threads_manage_insights',
+    'threads_keyword_search',
     // 'threads_profile_discovery',
   ];
   override maxConcurrentJob = 20; // Threads limits are per profile
@@ -828,37 +834,206 @@ export class ThreadsProvider extends SocialAbstract implements SocialProvider {
       throw new Error('Threads returned an unexpected posts response');
     }
 
-    return (parsed.data.data || []).map((post) => {
-      const rawType = post.media_type;
-      const children = post.children?.data || [];
-      const mediaType: ChannelPreviewPost['mediaType'] =
-        rawType === 'CAROUSEL_ALBUM'
-          ? 'carousel'
-          : rawType === 'IMAGE'
-          ? 'image'
-          : rawType === 'VIDEO'
-          ? 'video'
-          : 'text';
-      const mediaSource =
-        mediaType === 'carousel'
-          ? children
-          : mediaType === 'text'
-          ? []
-          : [post];
-      const media = mediaSource
-        .map((item) => this.previewMedia(item))
-        .filter((item): item is ChannelPreviewMedia => !!item);
+    return (parsed.data.data || []).map((post) => this.mapPreviewPost(post));
+  }
+
+  async discover(
+    id: string,
+    accessToken: string,
+    params: DiscoveryQuery
+  ): Promise<DiscoveryResult> {
+    const query = params.query?.trim();
+    if (!query) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Enter a keyword to search Threads'
+      );
+    }
+
+    const username = params.username?.replace(/^@+/, '').trim();
+    const limit = Math.min(100, Math.max(1, Number(params.limit) || 12));
+    const isTag = query.startsWith('#');
+    const fields = [
+      'id',
+      'media_type',
+      'media_url',
+      'permalink',
+      'thumbnail_url',
+      'timestamp',
+      'text',
+      'username',
+      'children{media_type,media_url,thumbnail_url}',
+    ].join(',');
+    const searchParams = new URLSearchParams({
+      q: isTag ? query.slice(1) : query,
+      search_type: 'RECENT',
+      ...(isTag ? { search_mode: 'TAG' } : {}),
+      limit: String(limit),
+      fields,
+      ...(username ? { author_username: username } : {}),
+      access_token: accessToken,
+    });
+
+    const payload: unknown = await (
+      await this.fetch(
+        `https://graph.threads.net/v1.0/keyword_search?${searchParams.toString()}`,
+        {},
+        this.identifier
+      )
+    ).json();
+    const parsed = previewResponseSchema.safeParse(payload);
+
+    if (!parsed.success) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Threads returned an unexpected search response'
+      );
+    }
+
+    const posts: DiscoveryPost[] = (parsed.data.data || []).map((post) =>
+      this.mapPreviewPost(post)
+    );
+
+    return {
+      provider: this.identifier,
+      posts,
+      query,
+      ...(username ? { username } : {}),
+    };
+  }
+
+  async discoverAction(
+    id: string,
+    accessToken: string,
+    request: DiscoveryActionRequest
+  ): Promise<DiscoveryActionResult> {
+    if (
+      request.action !== 'reply' &&
+      request.action !== 'quote' &&
+      request.action !== 'repost'
+    ) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Threads discovery supports replies, quotes, and reposts only'
+      );
+    }
+    if (!/^\d+$/.test(request.targetId)) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Invalid Threads post id'
+      );
+    }
+
+    if (request.action === 'repost') {
+      const payload = await (
+        await this.fetch(
+          `https://graph.threads.net/v1.0/${request.targetId}/repost?access_token=${encodeURIComponent(
+            accessToken
+          )}`,
+          { method: 'POST' },
+          this.identifier
+        )
+      ).json();
+
+      if (!payload?.id) {
+        throw new BadBody(
+          this.identifier,
+          JSON.stringify(payload || {}),
+          '{}',
+          'Threads did not confirm the repost'
+        );
+      }
 
       return {
-        id: post.id,
-        text: post.text || '',
-        url: post.permalink || undefined,
-        publishedAt: post.timestamp || '',
-        mediaType,
-        media,
-        username: post.username || undefined,
+        success: true,
+        action: 'repost',
+        targetId: request.targetId,
+        postId: String(payload.id),
       };
-    });
+    }
+
+    const text = request.text?.trim();
+    if (!text) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        request.action === 'reply'
+          ? 'Write a reply before posting'
+          : 'Write a quote before posting'
+      );
+    }
+    if (text.length > 500) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Threads posts are limited to 500 characters'
+      );
+    }
+
+    const containerId = await this.createTextContent(
+      id,
+      accessToken,
+      text,
+      request.action === 'reply' ? request.targetId : undefined,
+      request.action === 'quote' ? request.targetId : undefined
+    );
+    const { threadId, permalink } = await this.publishThread(
+      id,
+      accessToken,
+      containerId
+    );
+
+    return {
+      success: true,
+      action: request.action,
+      targetId: request.targetId,
+      postId: threadId,
+      ...(permalink ? { url: permalink } : {}),
+    };
+  }
+
+  private mapPreviewPost(
+    post: z.infer<typeof previewPostSchema>
+  ): ChannelPreviewPost {
+    const rawType = post.media_type;
+    const children = post.children?.data || [];
+    const mediaType: ChannelPreviewPost['mediaType'] =
+      rawType === 'CAROUSEL_ALBUM'
+        ? 'carousel'
+        : rawType === 'IMAGE'
+        ? 'image'
+        : rawType === 'VIDEO'
+        ? 'video'
+        : 'text';
+    const mediaSource =
+      mediaType === 'carousel'
+        ? children
+        : mediaType === 'text'
+        ? []
+        : [post];
+    const media = mediaSource
+      .map((item) => this.previewMedia(item))
+      .filter((item): item is ChannelPreviewMedia => !!item);
+
+    return {
+      id: post.id,
+      text: post.text || '',
+      url: post.permalink || undefined,
+      publishedAt: post.timestamp || '',
+      mediaType,
+      media,
+      username: post.username || undefined,
+    };
   }
 
   private previewMedia(

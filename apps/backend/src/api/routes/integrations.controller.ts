@@ -171,6 +171,7 @@ export class IntegrationsController {
             changeNickName: !!findIntegration?.changeNickname,
             analyticsDays: findIntegration?.analyticsDays?.() || [],
             previewSupported: !!findIntegration?.latestPosts,
+            discoverSupported: !!findIntegration?.discover,
             customer: p.customer,
             additionalSettings: p.additionalSettings || '[]',
             // the automation actions this channel's permissions allow
@@ -246,6 +247,30 @@ export class IntegrationsController {
       id,
       Math.min(24, Math.max(1, Number(limit) || 12))
     );
+  }
+
+  @Get('/:id/discover')
+  async discoverChannel(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string,
+    @Query('query') query?: string,
+    @Query('username') username?: string,
+    @Query('limit') limit?: string
+  ) {
+    return this._integrationService.discoverChannel(org, id, {
+      query,
+      username,
+      limit: Math.min(24, Math.max(1, Number(limit) || 12)),
+    });
+  }
+
+  @Post('/:id/discover/action')
+  async discoverAction(
+    @GetOrgFromRequest() org: Organization,
+    @Param('id') id: string,
+    @Body() body: { action?: string; targetId?: string; text?: string }
+  ) {
+    return this._integrationService.discoverAction(org, id, body);
   }
 
   @Get('/:id')

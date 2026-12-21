@@ -4,6 +4,11 @@ import {
   AutomationComment,
   ChannelPreviewMedia,
   ChannelPreviewPost,
+  DiscoveryActionRequest,
+  DiscoveryActionResult,
+  DiscoveryPost,
+  DiscoveryQuery,
+  DiscoveryResult,
   AutomationEvent,
   AutomationWebhookRequest,
   PendingCheckResponse,
@@ -53,6 +58,35 @@ const previewPostSchema = previewMediaSchema.extend({
 
 const previewResponseSchema = z.object({
   data: z.array(previewPostSchema).nullish(),
+});
+
+const discoveryMediaSchema = previewMediaSchema.extend({
+  id: z.union([z.string(), z.number()]).transform(String),
+  caption: z.string().nullish(),
+  permalink: z.string().nullish(),
+  timestamp: z.string().nullish(),
+  username: z.string().nullish(),
+  like_count: z.number().nullish(),
+  comments_count: z.number().nullish(),
+  children: z.object({ data: z.array(previewMediaSchema).nullish() }).nullish(),
+});
+
+const discoveryResponseSchema = z.object({
+  business_discovery: z
+    .object({
+      id: z.union([z.string(), z.number()]).transform(String).nullish(),
+      username: z.string().nullish(),
+      name: z.string().nullish(),
+      profile_picture_url: z.string().nullish(),
+      followers_count: z.number().nullish(),
+      media_count: z.number().nullish(),
+      media: z
+        .object({
+          data: z.array(discoveryMediaSchema).nullish(),
+        })
+        .nullish(),
+    })
+    .nullish(),
 });
 
 @Rules(
@@ -1530,6 +1564,191 @@ export class InstagramProvider
         username: post.username || undefined,
       };
     });
+  }
+
+  async discover(
+    id: string,
+    token: string,
+    params: DiscoveryQuery
+  ): Promise<DiscoveryResult> {
+    const [accessToken] = token.split('___');
+    const username = params.username?.replace(/^@+/, '').trim();
+    if (!username) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Enter an Instagram username to search'
+      );
+    }
+
+    const limit = Math.min(24, Math.max(1, Number(params.limit) || 12));
+    const mediaFields = [
+      'id',
+      'caption',
+      'media_type',
+      'media_url',
+      'permalink',
+      'thumbnail_url',
+      'timestamp',
+      'username',
+      'like_count',
+      'comments_count',
+      'children{media_type,media_url,thumbnail_url}',
+    ].join(',');
+    const fields = `business_discovery.username(${encodeURIComponent(
+      username
+    )}){id,username,name,profile_picture_url,followers_count,media_count,media.limit(${limit}){${mediaFields}}}`;
+
+    const payload: unknown = await (
+      await this.fetch(
+        `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${id}?fields=${fields}&access_token=${encodeURIComponent(
+          accessToken
+        )}`,
+        {},
+        this.identifier
+      )
+    ).json();
+    if (
+      !payload ||
+      typeof payload !== 'object' ||
+      !('business_discovery' in payload)
+    ) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Instagram returned an unexpected discovery response'
+      );
+    }
+    const parsed = discoveryResponseSchema.safeParse(payload);
+
+    if (!parsed.success) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Instagram returned an unexpected discovery response'
+      );
+    }
+
+    const discovery = parsed.data.business_discovery;
+    if (!discovery?.username) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        `Instagram account @${username} was not found as a public Business or Creator account`
+      );
+    }
+
+    const profile = {
+      ...(discovery.id ? { id: discovery.id } : {}),
+      username: discovery.username,
+      ...(discovery.name ? { name: discovery.name } : {}),
+      ...(discovery.profile_picture_url
+        ? { picture: discovery.profile_picture_url }
+        : {}),
+      ...(typeof discovery.followers_count === 'number'
+        ? { followersCount: discovery.followers_count }
+        : {}),
+      ...(typeof discovery.media_count === 'number'
+        ? { mediaCount: discovery.media_count }
+        : {}),
+    };
+    const posts: DiscoveryPost[] = (discovery.media?.data || []).map((post) => {
+      const children = post.children?.data || [];
+      const rawType = post.media_type;
+      const mediaType: ChannelPreviewPost['mediaType'] =
+        rawType === 'CAROUSEL_ALBUM' || children.length
+          ? 'carousel'
+          : rawType === 'VIDEO'
+          ? 'video'
+          : rawType === 'IMAGE'
+          ? 'image'
+          : 'text';
+      const mediaSource = children.length
+        ? children
+        : rawType === 'IMAGE' || rawType === 'VIDEO'
+        ? [post]
+        : [];
+      const media = mediaSource
+        .map((item) => this.previewMedia(item))
+        .filter((item): item is ChannelPreviewMedia => !!item);
+
+      return {
+        id: post.id,
+        text: post.caption || '',
+        url: post.permalink || undefined,
+        publishedAt: post.timestamp || '',
+        mediaType,
+        media,
+        username: post.username || discovery.username || undefined,
+        ...(typeof post.like_count === 'number'
+          ? { likeCount: post.like_count }
+          : {}),
+        ...(typeof post.comments_count === 'number'
+          ? { commentsCount: post.comments_count }
+          : {}),
+      };
+    });
+
+    return {
+      provider: this.identifier,
+      profile,
+      posts,
+      username: discovery.username,
+    };
+  }
+
+  async discoverAction(
+    id: string,
+    token: string,
+    request: DiscoveryActionRequest
+  ): Promise<DiscoveryActionResult> {
+    if (request.action !== 'like' && request.action !== 'unlike') {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Instagram discovery supports liking and unliking posts only'
+      );
+    }
+    if (!/^\d+$/.test(request.targetId)) {
+      throw new BadBody(
+        this.identifier,
+        '{}',
+        '{}',
+        'Invalid Instagram media id'
+      );
+    }
+
+    const [accessToken] = token.split('___');
+    const method = request.action === 'like' ? 'POST' : 'DELETE';
+    const payload = await (
+      await this.fetch(
+        `https://graph.facebook.com/${META_GRAPH_API_VERSION}/${id}/likes?media_id=${encodeURIComponent(
+          request.targetId
+        )}&access_token=${encodeURIComponent(accessToken)}`,
+        { method },
+        this.identifier
+      )
+    ).json();
+
+    if (!payload?.success) {
+      throw new BadBody(
+        this.identifier,
+        JSON.stringify(payload || {}),
+        '{}',
+        `Instagram did not confirm the ${request.action} action`
+      );
+    }
+
+    return {
+      success: true,
+      action: request.action,
+      targetId: request.targetId,
+    };
   }
 
   private previewMedia(

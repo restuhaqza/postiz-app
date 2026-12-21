@@ -10,6 +10,9 @@ import { IntegrationManager } from '@gitroom/nestjs-libraries/integrations/integ
 import {
   AnalyticsData,
   ChannelPreviewPost,
+  DiscoveryActionRequest,
+  DiscoveryActionResult,
+  DiscoveryResult,
   SocialProvider,
 } from '@gitroom/nestjs-libraries/integrations/social/social.integrations.interface';
 import { Integration, Organization } from '@prisma/client';
@@ -1020,13 +1023,13 @@ export class IntegrationService {
           );
         } catch (retryErr) {
           throw new HttpException(
-            this.previewErrorMessage(retryErr),
+            this.providerErrorMessage(retryErr),
             HttpStatus.BAD_GATEWAY
           );
         }
       } else {
         throw new HttpException(
-          this.previewErrorMessage(err),
+          this.providerErrorMessage(err),
           HttpStatus.BAD_GATEWAY
         );
       }
@@ -1055,7 +1058,266 @@ export class IntegrationService {
     };
   }
 
-  private previewErrorMessage(err: unknown) {
+  async discoverChannel(
+    org: Organization,
+    integrationId: string,
+    params: { query?: string; username?: string; limit?: number }
+  ): Promise<DiscoveryResult> {
+    const getIntegration = await this.getIntegrationById(org.id, integrationId);
+
+    if (
+      !getIntegration ||
+      getIntegration.deletedAt ||
+      getIntegration.type !== 'social'
+    ) {
+      throw new HttpException('Invalid integration', HttpStatus.NOT_FOUND);
+    }
+
+    const integrationProvider =
+      this._integrationManager.getSocialIntegration(
+        getIntegration.providerIdentifier
+      );
+    const discover = integrationProvider?.discover?.bind(integrationProvider);
+
+    if (!discover) {
+      throw new HttpException(
+        'This channel does not support discovery',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    const limit = Math.min(24, Math.max(1, Number(params.limit) || 12));
+    const query = typeof params.query === 'string' ? params.query.trim() : '';
+    let username =
+      typeof params.username === 'string'
+        ? params.username.trim().replace(/^@+/, '')
+        : '';
+
+    if (getIntegration.providerIdentifier === 'instagram') {
+      username = username || query.replace(/^@+/, '');
+      if (!username) {
+        throw new HttpException(
+          'Enter an Instagram username to search',
+          HttpStatus.BAD_REQUEST
+        );
+      }
+      if (!/^[A-Za-z0-9._]{1,30}$/.test(username)) {
+        throw new HttpException(
+          'Enter a valid Instagram username',
+          HttpStatus.BAD_REQUEST
+        );
+      }
+    } else if (getIntegration.providerIdentifier === 'threads') {
+      if (!query) {
+        throw new HttpException(
+          'Enter a keyword to search Threads',
+          HttpStatus.BAD_REQUEST
+        );
+      }
+      if (query.length > 100) {
+        throw new HttpException(
+          'Threads search keyword is too long',
+          HttpStatus.BAD_REQUEST
+        );
+      }
+      if (username && !/^[A-Za-z0-9._]{1,64}$/.test(username)) {
+        throw new HttpException(
+          'Enter a valid Threads username',
+          HttpStatus.BAD_REQUEST
+        );
+      }
+    } else {
+      throw new HttpException(
+        'This channel does not support discovery',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    const result = await this.withFreshIntegrationToken<DiscoveryResult>(
+      getIntegration,
+      integrationProvider,
+      () =>
+        discover(getIntegration.internalId, getIntegration.token, {
+          query: query || undefined,
+          username: username || undefined,
+          limit,
+        }),
+      'Could not search public posts. Reconnect the channel or check its permissions and try again.'
+    );
+
+    return {
+      ...result,
+      posts: [...result.posts].sort(
+        (left, right) =>
+          this.postTimestamp(right.publishedAt) -
+          this.postTimestamp(left.publishedAt)
+      ),
+    };
+  }
+
+  async discoverAction(
+    org: Organization,
+    integrationId: string,
+    body: { action?: string; targetId?: string; text?: string }
+  ): Promise<DiscoveryActionResult> {
+    const getIntegration = await this.getIntegrationById(org.id, integrationId);
+
+    if (
+      !getIntegration ||
+      getIntegration.deletedAt ||
+      getIntegration.type !== 'social'
+    ) {
+      throw new HttpException('Invalid integration', HttpStatus.NOT_FOUND);
+    }
+
+    const integrationProvider =
+      this._integrationManager.getSocialIntegration(
+        getIntegration.providerIdentifier
+      );
+    const discoverAction = integrationProvider?.discoverAction?.bind(
+      integrationProvider
+    );
+
+    if (!discoverAction) {
+      throw new HttpException(
+        'This channel does not support discovery actions',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    const action = typeof body?.action === 'string' ? body.action : '';
+    const allowedActions =
+      getIntegration.providerIdentifier === 'instagram'
+        ? ['like', 'unlike']
+        : getIntegration.providerIdentifier === 'threads'
+        ? ['reply', 'quote', 'repost']
+        : [];
+
+    if (!allowedActions.includes(action)) {
+      throw new HttpException(
+        'Unsupported action for this channel',
+        HttpStatus.BAD_REQUEST
+      );
+    }
+
+    const targetId =
+      typeof body?.targetId === 'string' ? body.targetId.trim() : '';
+    if (!/^\d+$/.test(targetId)) {
+      throw new HttpException('Invalid target post', HttpStatus.BAD_REQUEST);
+    }
+
+    let text: string | undefined;
+    if (action === 'reply' || action === 'quote') {
+      const raw = typeof body?.text === 'string' ? body.text.trim() : '';
+      const maxLength = integrationProvider.maxLength();
+      if (!raw) {
+        throw new HttpException(
+          action === 'reply'
+            ? 'Write a reply before posting'
+            : 'Write a quote before posting',
+          HttpStatus.BAD_REQUEST
+        );
+      }
+      if (raw.length > maxLength) {
+        throw new HttpException(
+          `Threads posts are limited to ${maxLength} characters`,
+          HttpStatus.BAD_REQUEST
+        );
+      }
+      text = raw;
+    }
+
+    return this.withFreshIntegrationToken<DiscoveryActionResult>(
+      getIntegration,
+      integrationProvider,
+      () =>
+        discoverAction(getIntegration.internalId, getIntegration.token, {
+          action: action as DiscoveryActionRequest['action'],
+          targetId,
+          ...(text !== undefined ? { text } : {}),
+        }),
+      'Could not complete the action. Check the channel permissions and try again.',
+      false
+    );
+  }
+
+  private async withFreshIntegrationToken<T>(
+    getIntegration: Integration,
+    integrationProvider: SocialProvider,
+    run: () => Promise<T>,
+    fallbackMessage: string,
+    retryOnRefresh = true
+  ): Promise<T> {
+    const refresh = async () => {
+      const data = await this._refreshIntegrationService
+        .refresh(getIntegration)
+        .catch((err) => {
+          if (err instanceof HttpException) {
+            throw err;
+          }
+          return undefined;
+        });
+      if (!data?.accessToken) {
+        throw new HttpException(
+          'Could not refresh the channel token. Reconnect the channel and try again.',
+          HttpStatus.BAD_GATEWAY
+        );
+      }
+      getIntegration.token = data.accessToken;
+      if (data.refreshToken) {
+        getIntegration.refreshToken = data.refreshToken;
+      }
+      if (integrationProvider.refreshWait) {
+        await timer(10000);
+      }
+    };
+
+    if (
+      dayjs(getIntegration.tokenExpiration).isBefore(dayjs()) &&
+      !integrationProvider.noRefreshBeforeCall
+    ) {
+      await refresh();
+    }
+
+    try {
+      return await run();
+    } catch (err) {
+      if (
+        err instanceof RefreshToken &&
+        !integrationProvider.noRefreshBeforeCall
+      ) {
+        await refresh();
+        if (!retryOnRefresh) {
+          throw new HttpException(
+            'The channel token expired during the action. Check the platform before trying again.',
+            HttpStatus.BAD_GATEWAY
+          );
+        }
+        try {
+          return await run();
+        } catch (retryErr) {
+          throw new HttpException(
+            this.providerErrorMessage(retryErr, fallbackMessage),
+            HttpStatus.BAD_GATEWAY
+          );
+        }
+      }
+      throw new HttpException(
+        this.providerErrorMessage(err, fallbackMessage),
+        HttpStatus.BAD_GATEWAY
+      );
+    }
+  }
+
+  private postTimestamp(value: string) {
+    const time = Date.parse(value.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'));
+    return Number.isNaN(time) ? 0 : time;
+  }
+
+  private providerErrorMessage(
+    err: unknown,
+    fallback = 'Could not load recent posts. Reconnect the channel or check its permissions and try again.'
+  ) {
     if (err && typeof err === 'object' && 'details' in err) {
       const details: unknown = err.details;
       if (Array.isArray(details) && details.length > 0) {
@@ -1094,7 +1356,7 @@ export class IntegrationService {
       return err.message;
     }
 
-    return 'Could not load recent posts. Reconnect the channel or check its permissions and try again.';
+    return fallback;
   }
 
   async checkAnalytics(
