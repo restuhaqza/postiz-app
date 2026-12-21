@@ -115,6 +115,7 @@ export class InstagramProvider
     'business_management',
     'instagram_content_publish',
     'instagram_manage_comments',
+    'instagram_manage_engagement',
     'instagram_manage_insights',
   ];
   // automations: page webhooks and private replies to comments
@@ -1571,7 +1572,8 @@ export class InstagramProvider
     token: string,
     params: DiscoveryQuery
   ): Promise<DiscoveryResult> {
-    const [accessToken] = token.split('___');
+    const [pageToken, userToken] = token.split('___');
+    const accessToken = userToken || pageToken;
     const username = params.username?.replace(/^@+/, '').trim();
     if (!username) {
       throw new BadBody(
@@ -1723,7 +1725,8 @@ export class InstagramProvider
       );
     }
 
-    const [accessToken] = token.split('___');
+    const [pageToken, userToken] = token.split('___');
+    const accessToken = userToken || pageToken;
     const method = request.action === 'like' ? 'POST' : 'DELETE';
     const payload = await (
       await this.fetch(
