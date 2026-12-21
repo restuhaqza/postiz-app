@@ -19,6 +19,7 @@ import { useT } from '@gitroom/react/translation/get.transation.service.client';
 import useCookie from 'react-use-cookie';
 import { SVGLine } from '@gitroom/frontend/components/launches/launches.component';
 import { LoadingComponent } from '@gitroom/frontend/components/layout/loading';
+import { useChannelPreviewModal } from '@gitroom/frontend/components/channel-preview/channel.preview.modal';
 import {
   suggestedFeatures,
   useReconnectSuggested,
@@ -44,6 +45,7 @@ export const PlatformAnalytics = () => {
   const fetch = useFetch();
   const t = useT();
   const router = useRouter();
+  const openChannelPreview = useChannelPreviewModal();
 
   const [current, setCurrent] = useState(0);
   const [key, setKey] = useState(7);
@@ -303,22 +305,55 @@ export const PlatformAnalytics = () => {
                   {dayjs().format('MMM D, YYYY')}
                 </div>
               </div>
-              <div className="flex p-[4px] border border-newTableBorder rounded-[8px] text-[14px] font-[500]">
-                {options.map((option) => (
+              <div className="flex items-center gap-[8px] mobile:flex-col mobile:items-stretch">
+                {currentIntegration.previewSupported && (
                   <button
                     type="button"
-                    key={option.key}
-                    onClick={() => setKey(option.key)}
-                    className={clsx(
-                      'pt-[6px] pb-[5px] px-[12px] min-w-[80px] text-center rounded-[6px] mobile:flex-1 mobile:min-w-0',
-                      keys === option.key
-                        ? 'text-textItemFocused bg-boxFocused'
-                        : 'text-textItemBlur'
-                    )}
+                    onClick={() =>
+                      openChannelPreview({
+                        id: currentIntegration.id,
+                        name: currentIntegration.name,
+                        picture: currentIntegration.picture,
+                        identifier: currentIntegration.identifier,
+                        profile: currentIntegration.display,
+                      })
+                    }
+                    className="flex h-[39px] items-center justify-center gap-[7px] rounded-[8px] border border-newTableBorder bg-newTableHeader px-[14px] text-[14px] font-[500] transition-colors hover:bg-boxHover mobile:w-full"
                   >
-                    {option.value}
+                    <svg
+                      width="17"
+                      height="17"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                    {t('channel_preview_button', 'Preview account')}
                   </button>
-                ))}
+                )}
+                <div className="flex p-[4px] border border-newTableBorder rounded-[8px] text-[14px] font-[500]">
+                  {options.map((option) => (
+                    <button
+                      type="button"
+                      key={option.key}
+                      onClick={() => setKey(option.key)}
+                      className={clsx(
+                        'pt-[6px] pb-[5px] px-[12px] min-w-[80px] text-center rounded-[6px] mobile:flex-1 mobile:min-w-0',
+                        keys === option.key
+                          ? 'text-textItemFocused bg-boxFocused'
+                          : 'text-textItemBlur'
+                      )}
+                    >
+                      {option.value}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
             <div className="flex-1">

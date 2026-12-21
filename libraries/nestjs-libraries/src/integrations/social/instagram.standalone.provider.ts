@@ -318,6 +318,15 @@ export class InstagramStandaloneProvider
     return [7, 30];
   }
 
+  async latestPosts(id: string, accessToken: string, limit: number) {
+    return instagramProvider.latestPosts(
+      id,
+      accessToken,
+      limit,
+      'graph.instagram.com'
+    );
+  }
+
   async analytics(id: string, accessToken: string, date: number, offset = 0) {
     return instagramProvider.analytics(
       id,

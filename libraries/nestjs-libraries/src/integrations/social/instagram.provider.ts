@@ -2,6 +2,8 @@ import {
   AnalyticsData,
   AuthTokenDetails,
   AutomationComment,
+  ChannelPreviewMedia,
+  ChannelPreviewPost,
   AutomationEvent,
   AutomationWebhookRequest,
   PendingCheckResponse,
@@ -32,6 +34,26 @@ import {
 import { Tool } from '@gitroom/nestjs-libraries/integrations/tool.decorator';
 import { DashboardFunction } from '@gitroom/nestjs-libraries/integrations/dashboard.function.decorator';
 import { hasExtension } from '@gitroom/helpers/utils/has.extension';
+import { z } from 'zod';
+
+const previewMediaSchema = z.object({
+  media_type: z.string().nullish(),
+  media_url: z.string().nullish(),
+  thumbnail_url: z.string().nullish(),
+});
+
+const previewPostSchema = previewMediaSchema.extend({
+  id: z.union([z.string(), z.number()]).transform(String),
+  caption: z.string().nullish(),
+  permalink: z.string().nullish(),
+  timestamp: z.string().nullish(),
+  username: z.string().nullish(),
+  children: z.object({ data: z.array(previewMediaSchema).nullish() }).nullish(),
+});
+
+const previewResponseSchema = z.object({
+  data: z.array(previewPostSchema).nullish(),
+});
 
 @Rules(
   [
@@ -1444,6 +1466,87 @@ export class InstagramProvider
 
   analyticsDays() {
     return [7, 30];
+  }
+
+  async latestPosts(
+    id: string,
+    token: string,
+    limit = 12,
+    type = 'graph.facebook.com'
+  ): Promise<ChannelPreviewPost[]> {
+    const [accessToken] = token.split('___');
+    const fields = [
+      'id',
+      'caption',
+      'media_type',
+      'media_url',
+      'permalink',
+      'thumbnail_url',
+      'timestamp',
+      'username',
+      'children{media_type,media_url,thumbnail_url}',
+    ].join(',');
+
+    const payload: unknown = await (
+      await this.fetch(
+        `https://${type}/${META_GRAPH_API_VERSION}/${id}/media?fields=${fields}&limit=${limit}&access_token=${accessToken}`,
+        {},
+        this.identifier
+      )
+    ).json();
+    const parsed = previewResponseSchema.safeParse(payload);
+
+    if (!parsed.success) {
+      throw new Error('Instagram returned an unexpected posts response');
+    }
+
+    return (parsed.data.data || []).map((post) => {
+      const children = post.children?.data || [];
+      const rawType = post.media_type;
+      const mediaType: ChannelPreviewPost['mediaType'] =
+        rawType === 'CAROUSEL_ALBUM' || children.length
+          ? 'carousel'
+          : rawType === 'VIDEO'
+          ? 'video'
+          : rawType === 'IMAGE'
+          ? 'image'
+          : 'text';
+      const mediaSource = children.length
+        ? children
+        : rawType === 'IMAGE' || rawType === 'VIDEO'
+        ? [post]
+        : [];
+      const media = mediaSource
+        .map((item) => this.previewMedia(item))
+        .filter((item): item is ChannelPreviewMedia => !!item);
+
+      return {
+        id: post.id,
+        text: post.caption || '',
+        url: post.permalink || undefined,
+        publishedAt: post.timestamp || '',
+        mediaType,
+        media,
+        username: post.username || undefined,
+      };
+    });
+  }
+
+  private previewMedia(
+    item: z.infer<typeof previewMediaSchema>
+  ): ChannelPreviewMedia | null {
+    const isVideo = item.media_type === 'VIDEO';
+    if (!isVideo && item.media_type !== 'IMAGE') {
+      return null;
+    }
+    if (!item.media_url && !item.thumbnail_url) {
+      return null;
+    }
+    return {
+      type: isVideo ? 'video' : 'image',
+      ...(item.media_url ? { url: item.media_url } : {}),
+      ...(item.thumbnail_url ? { thumbnailUrl: item.thumbnail_url } : {}),
+    };
   }
 
   async analytics(
